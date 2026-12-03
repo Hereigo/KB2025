@@ -60,35 +60,20 @@ Conditionals describe the result of a situation or condition. There are four mai
 
 ## 7. Quick memory guide
 
-Zero Conditional
+|     |     |     |
+| --- | --- | --- |
+| Zero Conditional | FACT                      | If + Present → Present   |
+| 1st  Conditional | REAL FUTURE               | If + Present → Will + V1 |
+| 2nd  Conditional | IMAGINARY NOW / FUTURE    | If + Past → Would + V1   |
+| 3rd  Conditional | IMAGINARY PAST            | If + Past Perfect → Would have + V3 |
+___
 
-FACT
-
-If + Present → Present
-
-First Conditional
-
-REAL FUTURE
-
-If + Present → Will + V1
-
-Second Conditional
-
-IMAGINARY NOW / FUTURE
-
-If + Past → Would + V1
-
-Third Conditional
-
-IMAGINARY PAST
-
-If + Past Perfect → Would have + V3
-
-The easiest way to remember:
+### The easiest way to remember:
 
 - Zero = always true.
 - First = possible.
 - Second = imaginary now or future.
 - Third = impossible to change because it happened in the past.
 
-Source: [Test-English – Zero, First, Second and Third Conditionals](<https://test-english.com/explanation/b2/first-second-third-conditionals/?utm_source=chatgpt.com>).
+---
+Source: [Test-English – Zero, First, Second and Third Conditionals](<https://test-english.com/explanation/b2/first-second-third-conditionals/?utm_source=chatgpt.com>)

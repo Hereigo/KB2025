@@ -26,23 +26,44 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
         continue
     fi
 
-    converted_file="${dir}/${filename_noext}_AAA.mp4"
+    # Keep the original extension in the name (clip.mov -> clip.mov_AAA.mp4),
+    # so clip.mov and clip.mp4 don't both write clip_AAA.mp4 and overwrite each other.
+    converted_file="${dir}/${filename}_AAA.mp4"
 
     # to CUT:
     # ffmpeg -ss 00:00:00 -to 23:59:59 -i "$file" -c:v ....
 
-    # -nostdin          : never wait for keyboard input (no overwrite prompt)
-    # -map 0:v:0        : first video stream only
-    # -an               : no audio (all audio tracks are removed)
-    # -map_metadata 0   : keep metadata (creation date etc.)
-    # -crf 24           : lower = better quality / bigger file (22..28 is sane)
+    # Codec of the first real video stream (V = skip embedded cover images)
+    codec=$(ffprobe -v error -select_streams V:0 -show_entries stream=codec_name -of csv=p=0 "$source_file")
+
+    # -crf 22           : lower = better quality / bigger file (20..22 ~ looks like source)
     # -preset slow      : smaller files than "fast" at the same quality
     # yuv420p10le       : 10-bit, better compression and less banding for x265
     # -tag:v hvc1       : makes HEVC playable on Apple devices / QuickTime
     # -tune animation   : add only for cartoons / anime
+    case "$codec" in
+        hevc)
+            # Already HEVC: copy video as is (no quality loss), only drop audio
+            echo "Already $codec, removing audio only: $filename"
+            video_opts=(-c:v copy -tag:v hvc1)
+            ;;
+        av1)
+            # Already AV1: copy video as is (no quality loss), only drop audio
+            echo "Already $codec, removing audio only: $filename"
+            video_opts=(-c:v copy)
+            ;;
+        *)
+            video_opts=(-c:v libx265 -crf 22 -preset slow -pix_fmt yuv420p10le -tag:v hvc1)
+            ;;
+    esac
+
+    # -nostdin          : never wait for keyboard input (no overwrite prompt)
+    # -map 0:V:0        : first video stream only (capital V skips cover images)
+    # -an               : no audio (all audio tracks are removed)
+    # -map_metadata 0   : keep metadata (creation date etc.)
     if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
-        -map 0:v:0 -map_metadata 0 \
-        -c:v libx265 -crf 24 -preset slow -pix_fmt yuv420p10le -tag:v hvc1 \
+        -map 0:V:0 -map_metadata 0 \
+        "${video_opts[@]}" \
         -an \
         "$converted_file"; then
         echo "FAILED, keeping source: $source_file"
@@ -62,15 +83,7 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
         continue
     fi
 
-    source_size=$(stat -c %s -- "$source_file")
-    converted_size=$(stat -c %s -- "$converted_file")
-
-    if [ "$source_size" -gt "$converted_size" ]; then
-        rm -- "$source_file"
-    else
-        echo "Converted file is not smaller, keeping source: $source_file"
-        rm -- "$converted_file"
-    fi
+    rm -- "$source_file"
 done
 
 echo "Convertation done."

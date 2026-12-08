@@ -30,7 +30,8 @@ rename_final() {
 
     # Format as 10 digits: (4 decimal before) + . + (5 after)
     # (with leading zeros if necessary)
-    prefix=$(printf "%010.5f" "$duration")
+    # LC_ALL=C: always use '.' as decimal separator (ru_RU, uk_UA, de_DE use ',')
+    prefix=$(LC_ALL=C printf "%010.5f" "$duration")
 
     file_dir=$(dirname -- "$file")
     base=$(basename -- "$file")
@@ -63,8 +64,10 @@ rename_final() {
     mv -- "$file" "$newname"
 }
 
+# Usage: try_convert MAX_PERCENT VIDEO_OPTIONS...
 # Write $source_file to $tmp_file without audio, using the given video options.
-# Returns 0 if the result is good (complete and smaller than the source).
+# Returns 0 if the result is good: complete, and smaller than MAX_PERCENT % of
+# the source size (100 = any gain, 90 = at least 10% smaller).
 # Otherwise deletes $tmp_file and returns 1.
 #
 # -nostdin          : never wait for keyboard input (no overwrite prompt)
@@ -72,6 +75,8 @@ rename_final() {
 # -an               : no audio (all audio tracks are removed)
 # -map_metadata 0   : keep metadata (creation date etc.)
 try_convert() {
+    local max_percent="$1"
+    shift
     local source_duration converted_duration src_size out_size
 
     if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
@@ -94,11 +99,11 @@ try_convert() {
         return 1
     fi
 
-    # The result must be smaller than the source
+    # The result must be smaller than max_percent % of the source
     src_size=$(stat -c '%s' -- "$source_file")
     out_size=$(stat -c '%s' -- "$tmp_file")
-    if (( out_size >= src_size )); then
-        echo "No size gain ($src_size -> $out_size): $source_file"
+    if (( out_size * 100 >= src_size * max_percent )); then
+        echo "Not enough size gain ($src_size -> $out_size, need < ${max_percent}%): $source_file"
         rm -f -- "$tmp_file"
         return 1
     fi
@@ -156,26 +161,29 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
             echo "Already $codec, removing audio only: $filename"
             video_opts=(-c:v copy -tag:v hvc1)
             copy_only=1
+            max_percent=100   # lossless: any size gain is worth it
             ;;
         av1)
             # Already AV1: copy video as is (no quality loss), only drop audio
             echo "Already $codec, removing audio only: $filename"
             video_opts=(-c:v copy)
             copy_only=1
+            max_percent=100   # lossless: any size gain is worth it
             ;;
         *)
             video_opts=(-c:v libx265 -crf 22 -preset slow -pix_fmt yuv420p10le -tag:v hvc1)
             copy_only=0
+            max_percent=90    # re-encode loses some quality: require >= 10% gain
             ;;
     esac
 
-    if try_convert "${video_opts[@]}"; then
+    if try_convert "$max_percent" "${video_opts[@]}"; then
         :   # HEVC conversion is good
     elif (( ! copy_only )) && {
             # Fallback: HEVC conversion not usable -> keep the original video
             # stream as is (no quality loss) and only remove audio
             echo "Fallback, removing audio only: $filename"
-            try_convert -c:v copy
+            try_convert 100 -c:v copy
         }; then
         :   # audio-only removal is good
     else

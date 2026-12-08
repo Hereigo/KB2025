@@ -32,7 +32,8 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
     # ffmpeg -ss 00:00:00 -to 23:59:59 -i "$file" -c:v ....
 
     # -nostdin          : never wait for keyboard input (no overwrite prompt)
-    # -map 0:v:0 0:a?   : first video stream + all audio tracks (if any)
+    # -map 0:v:0        : first video stream only
+    # -an               : no audio (all audio tracks are removed)
     # -map_metadata 0   : keep metadata (creation date etc.)
     # -crf 24           : lower = better quality / bigger file (22..28 is sane)
     # -preset slow      : smaller files than "fast" at the same quality
@@ -40,9 +41,9 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
     # -tag:v hvc1       : makes HEVC playable on Apple devices / QuickTime
     # -tune animation   : add only for cartoons / anime
     if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
-        -map 0:v:0 -map 0:a? -map_metadata 0 \
+        -map 0:v:0 -map_metadata 0 \
         -c:v libx265 -crf 24 -preset slow -pix_fmt yuv420p10le -tag:v hvc1 \
-        -c:a aac -b:a 160k \
+        -an \
         "$converted_file"; then
         echo "FAILED, keeping source: $source_file"
         rm -f -- "$converted_file"
@@ -130,4 +131,5 @@ while IFS= read -r file; do
 done
 
 # poweroff
+
 ```

@@ -81,12 +81,27 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
         continue
     fi
 
+    # Re-encoding can make already well-compressed files bigger:
+    # keep the source in that case.
+    src_size=$(stat -c '%s' -- "$source_file")
+    out_size=$(stat -c '%s' -- "$converted_file")
+    if (( out_size >= src_size )); then
+        echo "No size gain ($src_size -> $out_size), keeping source: $source_file"
+        rm -f -- "$converted_file"
+        continue
+    fi
+
+    # Keep the original file modification time
+    touch -r "$source_file" -- "$converted_file"
+
     rm -- "$source_file"
 done
 
 echo "Convertation done."
 
-find "$dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' \) |
+# Rename only successful outputs of the first part (*_AAA.mp4).
+# Sources that failed are left untouched, so the next run retries them.
+find "$dir" -maxdepth 1 -type f -iname '*_AAA.mp4' |
 while IFS= read -r file; do
     duration=$(get_duration "$file")
 

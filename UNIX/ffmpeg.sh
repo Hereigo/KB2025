@@ -1,5 +1,11 @@
 #!/bin/bash
 
+# Converts videos to HEVC without audio and renames the result to
+# DDDD.DDDDD_SIZE.ext (duration_bytes).
+# For every source exactly ONE file remains:
+#   - the converted file, if conversion succeeded and it is smaller, or
+#   - the source file, if conversion failed or the result is not smaller.
+
 # Define directories
 dir="/home/user/Videos"
 
@@ -11,22 +17,82 @@ get_duration() {
     ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"
 }
 
+# Rename a finished file to DDDD.DDDDD_SIZE[_N].ext
+rename_final() {
+    local file="$1" duration prefix file_dir base size ext newname i
+
+    duration=$(get_duration "$file")
+    if [[ -z "$duration" || "$duration" == "N/A" ]]; then
+        echo "Cannot read duration, not renaming: $file"
+        return
+    fi
+
+    # Format as 10 digits: (4 decimal before) + . + (5 after)
+    # (with leading zeros if necessary)
+    prefix=$(printf "%010.5f" "$duration")
+
+    file_dir=$(dirname -- "$file")
+    base=$(basename -- "$file")
+
+    # File size in bytes. -- : filenames beginning with '-' are not options.
+    size=$(stat -c '%s' -- "$file")
+
+    ext=""
+    # Check the filename only (not the full path), ignore hidden files like ".foo"
+    if [[ "$base" == *.* && "$base" != .* ]]; then
+        ext=".${base##*.}"
+    fi
+
+    newname="${file_dir}/${prefix}_${size}${ext}"
+
+    # Add _1, _2, ... while the name is taken by another file
+    i=1
+    while [[ -e "$newname" && "$newname" != "$file" ]]; do
+        newname="${file_dir}/${prefix}_${size}_${i}${ext}"
+        ((i++))
+    done
+
+    if [[ "$newname" == "$file" ]]; then
+        return
+    fi
+
+    echo "Renaming:"
+    echo "  $base"
+    echo "  -> $(basename -- "$newname")"
+    mv -- "$file" "$newname"
+}
+
+# If the script is interrupted (Ctrl+C, kill), remove the unfinished output
+tmp_file=""
+trap '[[ -n "$tmp_file" ]] && rm -f -- "$tmp_file"; exit 130' INT TERM
+
 for source_file in "$dir"/*.{mp4,mov,mkv}; do
 
     filename=$(basename -- "$source_file")
     filename_noext="${filename%.*}"
 
-    # Skip files that were already converted:
-    #   - leftover outputs of this script (*_AAA.mp4)
-    #   - files already renamed by the second part (DDDD.DDDDD_SIZE[_N].ext)
-    if [[ "$filename_noext" == *_AAA || "$filename_noext" =~ ^[0-9]{4}\.[0-9]{5}_[0-9]+(_[0-9]+)?$ ]]; then
+    # Unfinished output of an interrupted run: delete it, the source is still there
+    if [[ "$filename_noext" == *_TMP ]]; then
+        echo "Removing unfinished output: $filename"
+        rm -f -- "$source_file"
+        continue
+    fi
+
+    # Already final (DDDD.DDDDD_SIZE[_N].ext): nothing to do
+    if [[ "$filename_noext" =~ ^[0-9]{4,}\.[0-9]{5}_[0-9]+(_[0-9]+)?$ ]]; then
         echo "Skipping (already converted): $filename"
         continue
     fi
 
-    # Keep the original extension in the name (clip.mov -> clip.mov_AAA.mp4),
-    # so clip.mov and clip.mp4 don't both write clip_AAA.mp4 and overwrite each other.
-    converted_file="${dir}/${filename}_AAA.mp4"
+    # Finished output of an older version of this script: just rename it
+    if [[ "$filename_noext" == *_AAA ]]; then
+        rename_final "$source_file"
+        continue
+    fi
+
+    # Keep the original extension in the name (clip.mov -> clip.mov_TMP.mp4),
+    # so clip.mov and clip.mp4 don't both write clip_TMP.mp4 and overwrite each other.
+    tmp_file="${dir}/${filename}_TMP.mp4"
 
     # to CUT:
     # ffmpeg -ss 00:00:00 -to 23:59:59 -i "$file" -c:v ....
@@ -63,97 +129,50 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
         -map 0:V:0 -map_metadata 0 \
         "${video_opts[@]}" \
         -an \
-        "$converted_file"; then
+        "$tmp_file"; then
         echo "FAILED, keeping source: $source_file"
-        rm -f -- "$converted_file"
+        rm -f -- "$tmp_file"
+        tmp_file=""
+        rename_final "$source_file"
         continue
     fi
-    echo "Created - $converted_file"
 
     # Sanity check: durations must match within 1 second,
     # otherwise the output is probably truncated.
     source_duration=$(get_duration "$source_file")
-    converted_duration=$(get_duration "$converted_file")
+    converted_duration=$(get_duration "$tmp_file")
     if ! awk -v a="$source_duration" -v b="$converted_duration" \
         'BEGIN { exit !(a != "" && b != "" && (a - b) ^ 2 < 1) }'; then
         echo "Duration mismatch ($source_duration vs $converted_duration), keeping source: $source_file"
-        rm -f -- "$converted_file"
+        rm -f -- "$tmp_file"
+        tmp_file=""
+        rename_final "$source_file"
         continue
     fi
 
-    # Re-encoding can make already well-compressed files bigger:
-    # keep the source in that case.
+    # Keep the smaller of the two files
     src_size=$(stat -c '%s' -- "$source_file")
-    out_size=$(stat -c '%s' -- "$converted_file")
+    out_size=$(stat -c '%s' -- "$tmp_file")
     if (( out_size >= src_size )); then
         echo "No size gain ($src_size -> $out_size), keeping source: $source_file"
-        rm -f -- "$converted_file"
+        rm -f -- "$tmp_file"
+        tmp_file=""
+        rename_final "$source_file"
         continue
     fi
 
+    # Converted file is good and smaller: keep it, remove the source
+    echo "Created ($src_size -> $out_size bytes): $tmp_file"
+
     # Keep the original file modification time
-    touch -r "$source_file" -- "$converted_file"
+    touch -r "$source_file" -- "$tmp_file"
 
     rm -- "$source_file"
+    final_file="$tmp_file"
+    tmp_file=""
+    rename_final "$final_file"
 done
 
 echo "Convertation done."
-
-# Rename only successful outputs of the first part (*_AAA.mp4).
-# Sources that failed are left untouched, so the next run retries them.
-find "$dir" -maxdepth 1 -type f -iname '*_AAA.mp4' |
-while IFS= read -r file; do
-    duration=$(get_duration "$file")
-
-    if [[ -z "$duration" || "$duration" == "N/A" ]]; then
-        echo "Cannot read duration, skipping: $file"
-        continue
-    fi
-
-    # Format as 10 digits: (4 decimal before) + . + (5 after)
-    # (with leading zeros if necessary)
-    prefix=$(printf "%010.5f" "$duration")
-
-    file_dir=$(dirname -- "$file")
-    base=$(basename -- "$file")
-
-    # Get the file size in bytes.
-    # stat -c '%s' prints only the size.
-    # -- marks the end of command options so filenames beginning with '-'
-    # are treated as filenames instead of options.
-    size=$(stat -c '%s' -- "$file")
-
-    ext=""
-    # Check the filename only (not the full path), ignore hidden files like ".foo"
-    if [[ "$base" == *.* && "$base" != .* ]]; then
-        ext=".${base##*.}"
-    fi
-
-    newname="${file_dir}/${prefix}_${size}${ext}"
-
-    i=1
-    # Repeat while:
-    #   1. A file with the desired name already exists, and
-    #   2. That existing file is not the file we're currently processing.
-    #
-    # The second condition prevents treating the current file as a collision
-    # if it already has the desired name.
-    while [[ -e "$newname" && "$newname" != "$file" ]]; do
-        newname="${file_dir}/${prefix}_${size}_${i}${ext}"
-        ((i++))
-    done
-
-    if [[ "$newname" == "$file" ]]; then
-        continue
-    fi
-
-    echo "Renaming:"
-    echo "  $base"
-    echo "  -> $(basename -- "$newname")"
-
-    # Rename the file.
-    # -- prevents filenames beginning with '-' from being treated as options.
-    mv -- "$file" "$newname"
-done
 
 # poweroff

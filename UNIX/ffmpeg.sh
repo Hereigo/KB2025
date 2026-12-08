@@ -130,6 +130,45 @@ try_convert() {
     return 0
 }
 
+# Usage: worth_encoding MAX_PERCENT VIDEO_OPTIONS...
+# Quick estimate before a long full re-encode: encode 3 short samples (at 20%,
+# 50%, 80% of the video) and compare with the source video bytes of the same
+# parts. Returns 1 if the full encode will almost surely miss MAX_PERCENT
+# (5% safety margin), else 0. Short videos are always worth a try.
+# The samples are written to $tmp_file (overwritten later, removed on Ctrl+C).
+worth_encoding() {
+    local max_percent="$1"
+    shift
+    local sample_len=10 dur pct pos src_bytes=0 out_bytes=0 b
+
+    dur=$(get_video_duration "$source_file")
+    # Short video (< 90 s): a full encode is cheap enough
+    awk -v d="$dur" 'BEGIN { exit !(d != "" && d != "N/A" && d >= 90) }' || return 0
+
+    for pct in 20 50 80; do
+        pos=$(awk -v d="$dur" -v p="$pct" 'BEGIN { printf "%.3f", d * p / 100 }')
+
+        # Source video bytes from $pos for $sample_len seconds (starts at the
+        # keyframe before $pos, so slightly too big: errs towards encoding)
+        b=$(ffprobe -v error -select_streams V:0 -read_intervals "${pos}%+${sample_len}" \
+            -show_entries packet=size -of csv=p=0 "$source_file" |
+            awk -F, '{ s += $1 } END { print s + 0 }')
+        (( src_bytes += b ))
+
+        ffmpeg -nostdin -v error -y -ss "$pos" -t "$sample_len" -i "$source_file" \
+            -map 0:V:0 "$@" -an "$tmp_file" || { rm -f -- "$tmp_file"; return 0; }
+        (( out_bytes += $(stat -c '%s' -- "$tmp_file") ))
+    done
+    rm -f -- "$tmp_file"
+
+    if (( src_bytes > 0 && out_bytes * 100 >= src_bytes * (max_percent + 5) )); then
+        echo "Samples: $src_bytes -> $out_bytes bytes, too little gain expected"
+        return 1
+    fi
+    echo "Samples: $src_bytes -> $out_bytes bytes, encoding"
+    return 0
+}
+
 # If the script is interrupted (Ctrl+C, kill), remove the unfinished output
 tmp_file=""
 cleanup() {
@@ -173,8 +212,9 @@ for source_file in "$dir"/*.{mp4,mov,mkv,m4v,avi,webm,3gp,mts,wmv}; do
     # Codec of the first real video stream (V = skip embedded cover images)
     codec=$(ffprobe -v error -select_streams V:0 -show_entries stream=codec_name -of csv=p=0 "$source_file")
 
-    # -crf 22           : lower = better quality / bigger file (20..22 ~ looks like source)
-    # -preset slow      : smaller files than "fast" at the same quality
+    # -crf 21           : lower = better quality / bigger file (20..22 ~ looks like source)
+    # -preset medium    : ~2.3x faster than "slow"; -1 CRF compensates the quality
+    #                     (files ~5-10% bigger). Use "slow" for max compression.
     # yuv420p10le       : 10-bit, better compression and less banding for x265
     # -tag:v hvc1       : makes HEVC playable on Apple devices / QuickTime
     # -tune animation   : add only for cartoons / anime
@@ -194,7 +234,8 @@ for source_file in "$dir"/*.{mp4,mov,mkv,m4v,avi,webm,3gp,mts,wmv}; do
             max_percent=100   # lossless: any size gain is worth it
             ;;
         *)
-            video_opts=(-c:v libx265 -crf 22 -preset slow -pix_fmt yuv420p10le -tag:v hvc1)
+            video_opts=(-c:v libx265 -crf 21 -preset medium -pix_fmt yuv420p10le -tag:v hvc1
+                        -x265-params log-level=error)
             copy_only=0
             max_percent=90    # re-encode loses some quality: require >= 10% gain
             ;;
@@ -211,7 +252,16 @@ for source_file in "$dir"/*.{mp4,mov,mkv,m4v,avi,webm,3gp,mts,wmv}; do
         fi
     fi
 
-    if try_convert "$max_percent" "${video_opts[@]}"; then
+    if (( ! copy_only )) && ! worth_encoding "$max_percent" "${video_opts[@]}"; then
+        # Samples show HEVC won't help: skip the slow full encode
+        echo "Fallback, removing audio only: $filename"
+        try_convert 100 -c:v copy || {
+            echo "Keeping source unchanged: $source_file"
+            tmp_file=""
+            rename_final "$source_file"
+            continue
+        }
+    elif try_convert "$max_percent" "${video_opts[@]}"; then
         :   # HEVC conversion is good
     elif (( ! copy_only )) && {
             # Fallback: HEVC conversion not usable -> keep the original video

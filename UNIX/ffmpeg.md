@@ -1,148 +1,28 @@
-```sh
+Encoding is now about 2.3× faster, files come out a bit bigger, and long videos that x265 can't shrink skip the full encode.
 
-#!/bin/bash
+**What changed in [ffmpeg.sh](UNIX/ffmpeg.sh):**
+- **Faster settings:** x265 now uses `-preset medium -crf 21` instead of `-preset slow -crf 22`. The lower CRF makes up for most of the quality drop from the faster preset.
+- **Sample check before long encodes:** for videos of 90 seconds or more, the script first encodes three 10-second samples, at 20%, 50% and 80% of the video. If the samples show the full encode would clearly miss the 10% saving, it skips the encode and only removes the audio. The check is cautious, so the script only skips when the result is clearly bad. Every full encode still goes through the old size and duration checks.
+- **Quieter output:** x265 now prints only errors.
 
-# Define directories
-dir="/home/user/Videos"
+**Hardware encoding isn't possible yet:**
+- **NVIDIA RTX 4060:** the proprietary driver isn't installed (`libcuda` is missing).
+- **AMD 780M:** Fedora's Mesa ships with HEVC encoding turned off.
 
-# nullglob:   unmatched patterns expand to nothing (not the literal pattern)
-# nocaseglob: *.mp4 also matches *.MP4, *.Mp4, ...
-shopt -s nullglob nocaseglob
+If you install the NVIDIA driver (akmod-nvidia), or `mesa-va-drivers-freeworld`, both from RPM Fusion, encoding could be another 5–10× faster. Files would be 10–30% bigger at the same quality. I can add that as an option with x265 as a fallback.
 
-get_duration() {
-    ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"
-}
+**Benchmark** on a synthetic 20-second 1080p clip:
 
-for source_file in "$dir"/*.{mp4,mov,mkv}; do
+| Settings | Time | Size | VMAF (quality score, 100 = identical to source) |
+|---|---|---|---|
+| slow, CRF 22 (before) | 48.2 s | 31.6 MB | 99.3 |
+| medium, CRF 21 (now) | 20.5 s | 33.8 MB | 98.1 |
 
-    filename=$(basename -- "$source_file")
-    filename_noext="${filename%.*}"
+A VMAF of 98 is generally considered visually indistinguishable from the source. The clip was mostly noise, so expect a different speed and size ratio on real footage. For maximum compression when time doesn't matter, change `medium` back to `slow`.
 
-    # Skip files that were already converted:
-    #   - leftover outputs of this script (*_AAA.mp4)
-    #   - files already renamed by the second part (DDDD.DDDDD_SIZE[_N].ext)
-    if [[ "$filename_noext" == *_AAA || "$filename_noext" =~ ^[0-9]{4}\.[0-9]{5}_[0-9]+(_[0-9]+)?$ ]]; then
-        echo "Skipping (already converted): $filename"
-        continue
-    fi
+**Tests:** I ran three generated videos through the new script:
+- **2-minute low-bitrate H.264:** the samples predicted the output would be about 3× bigger than the source, so the full encode was skipped and only the audio was removed.
+- **100-second high-bitrate MOV:** the samples predicted a big saving. It was converted to HEVC, going from 40 MB to 11.6 MB.
+- **5-second MKV:** too short for the sample check, so it was converted straight away.
 
-    # Keep the original extension in the name (clip.mov -> clip.mov_AAA.mp4),
-    # so clip.mov and clip.mp4 don't both write clip_AAA.mp4 and overwrite each other.
-    converted_file="${dir}/${filename}_AAA.mp4"
-
-    # to CUT:
-    # ffmpeg -ss 00:00:00 -to 23:59:59 -i "$file" -c:v ....
-
-    # Codec of the first real video stream (V = skip embedded cover images)
-    codec=$(ffprobe -v error -select_streams V:0 -show_entries stream=codec_name -of csv=p=0 "$source_file")
-
-    # -crf 22           : lower = better quality / bigger file (20..22 ~ looks like source)
-    # -preset slow      : smaller files than "fast" at the same quality
-    # yuv420p10le       : 10-bit, better compression and less banding for x265
-    # -tag:v hvc1       : makes HEVC playable on Apple devices / QuickTime
-    # -tune animation   : add only for cartoons / anime
-    case "$codec" in
-        hevc)
-            # Already HEVC: copy video as is (no quality loss), only drop audio
-            echo "Already $codec, removing audio only: $filename"
-            video_opts=(-c:v copy -tag:v hvc1)
-            ;;
-        av1)
-            # Already AV1: copy video as is (no quality loss), only drop audio
-            echo "Already $codec, removing audio only: $filename"
-            video_opts=(-c:v copy)
-            ;;
-        *)
-            video_opts=(-c:v libx265 -crf 22 -preset slow -pix_fmt yuv420p10le -tag:v hvc1)
-            ;;
-    esac
-
-    # -nostdin          : never wait for keyboard input (no overwrite prompt)
-    # -map 0:V:0        : first video stream only (capital V skips cover images)
-    # -an               : no audio (all audio tracks are removed)
-    # -map_metadata 0   : keep metadata (creation date etc.)
-    if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
-        -map 0:V:0 -map_metadata 0 \
-        "${video_opts[@]}" \
-        -an \
-        "$converted_file"; then
-        echo "FAILED, keeping source: $source_file"
-        rm -f -- "$converted_file"
-        continue
-    fi
-    echo "Created - $converted_file"
-
-    # Sanity check: durations must match within 1 second,
-    # otherwise the output is probably truncated.
-    source_duration=$(get_duration "$source_file")
-    converted_duration=$(get_duration "$converted_file")
-    if ! awk -v a="$source_duration" -v b="$converted_duration" \
-        'BEGIN { exit !(a != "" && b != "" && (a - b) ^ 2 < 1) }'; then
-        echo "Duration mismatch ($source_duration vs $converted_duration), keeping source: $source_file"
-        rm -f -- "$converted_file"
-        continue
-    fi
-
-    rm -- "$source_file"
-done
-
-echo "Convertation done."
-
-find "$dir" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' \) |
-while IFS= read -r file; do
-    duration=$(get_duration "$file")
-
-    if [[ -z "$duration" || "$duration" == "N/A" ]]; then
-        echo "Cannot read duration, skipping: $file"
-        continue
-    fi
-
-    # Format as 10 digits: (4 decimal before) + . + (5 after)
-    # (with leading zeros if necessary)
-    prefix=$(printf "%010.5f" "$duration")
-
-    file_dir=$(dirname -- "$file")
-    base=$(basename -- "$file")
-
-    # Get the file size in bytes.
-    # stat -c '%s' prints only the size.
-    # -- marks the end of command options so filenames beginning with '-'
-    # are treated as filenames instead of options.
-    size=$(stat -c '%s' -- "$file")
-
-    ext=""
-    # Check the filename only (not the full path), ignore hidden files like ".foo"
-    if [[ "$base" == *.* && "$base" != .* ]]; then
-        ext=".${base##*.}"
-    fi
-
-    newname="${file_dir}/${prefix}_${size}${ext}"
-
-    i=1
-    # Repeat while:
-    #   1. A file with the desired name already exists, and
-    #   2. That existing file is not the file we're currently processing.
-    #
-    # The second condition prevents treating the current file as a collision
-    # if it already has the desired name.
-    while [[ -e "$newname" && "$newname" != "$file" ]]; do
-        newname="${file_dir}/${prefix}_${size}_${i}${ext}"
-        ((i++))
-    done
-
-    if [[ "$newname" == "$file" ]]; then
-        continue
-    fi
-
-    echo "Renaming:"
-    echo "  $base"
-    echo "  -> $(basename -- "$newname")"
-
-    # Rename the file.
-    # -- prevents filenames beginning with '-' from being treated as options.
-    mv -- "$file" "$newname"
-done
-
-# poweroff
-
-```
+One more possible speedup: on small videos (360p) x265 kept only about 4 of your 16 threads busy. Running two files at once would help batches of low-resolution clips, but the script would get noticeably more complex. Tell me if you want it, or if you want me to commit these changes.

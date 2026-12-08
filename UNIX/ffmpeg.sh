@@ -3,8 +3,9 @@
 # Converts videos to HEVC without audio and renames the result to
 # DDDD.DDDDD_SIZE.ext (duration_bytes).
 # For every source exactly ONE file remains:
-#   - the converted file, if conversion succeeded and it is smaller, or
-#   - the source file, if conversion failed or the result is not smaller.
+#   1. the HEVC-converted file, if it is good and smaller, else
+#   2. the source with audio removed (video copied as is), if it is good and smaller, else
+#   3. the source file unchanged.
 
 # Define directories
 dir="/home/user/Videos"
@@ -62,6 +63,50 @@ rename_final() {
     mv -- "$file" "$newname"
 }
 
+# Write $source_file to $tmp_file without audio, using the given video options.
+# Returns 0 if the result is good (complete and smaller than the source).
+# Otherwise deletes $tmp_file and returns 1.
+#
+# -nostdin          : never wait for keyboard input (no overwrite prompt)
+# -map 0:V:0        : first video stream only (capital V skips cover images)
+# -an               : no audio (all audio tracks are removed)
+# -map_metadata 0   : keep metadata (creation date etc.)
+try_convert() {
+    local source_duration converted_duration src_size out_size
+
+    if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
+        -map 0:V:0 -map_metadata 0 \
+        "$@" \
+        -an \
+        "$tmp_file"; then
+        echo "FAILED: $source_file"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+
+    # Durations must match within 1 second, otherwise the output is probably truncated.
+    source_duration=$(get_duration "$source_file")
+    converted_duration=$(get_duration "$tmp_file")
+    if ! awk -v a="$source_duration" -v b="$converted_duration" \
+        'BEGIN { exit !(a != "" && b != "" && (a - b) ^ 2 < 1) }'; then
+        echo "Duration mismatch ($source_duration vs $converted_duration): $source_file"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+
+    # The result must be smaller than the source
+    src_size=$(stat -c '%s' -- "$source_file")
+    out_size=$(stat -c '%s' -- "$tmp_file")
+    if (( out_size >= src_size )); then
+        echo "No size gain ($src_size -> $out_size): $source_file"
+        rm -f -- "$tmp_file"
+        return 1
+    fi
+
+    echo "Created ($src_size -> $out_size bytes): $tmp_file"
+    return 0
+}
+
 # If the script is interrupted (Ctrl+C, kill), remove the unfinished output
 tmp_file=""
 trap '[[ -n "$tmp_file" ]] && rm -f -- "$tmp_file"; exit 130' INT TERM
@@ -110,59 +155,37 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
             # Already HEVC: copy video as is (no quality loss), only drop audio
             echo "Already $codec, removing audio only: $filename"
             video_opts=(-c:v copy -tag:v hvc1)
+            copy_only=1
             ;;
         av1)
             # Already AV1: copy video as is (no quality loss), only drop audio
             echo "Already $codec, removing audio only: $filename"
             video_opts=(-c:v copy)
+            copy_only=1
             ;;
         *)
             video_opts=(-c:v libx265 -crf 22 -preset slow -pix_fmt yuv420p10le -tag:v hvc1)
+            copy_only=0
             ;;
     esac
 
-    # -nostdin          : never wait for keyboard input (no overwrite prompt)
-    # -map 0:V:0        : first video stream only (capital V skips cover images)
-    # -an               : no audio (all audio tracks are removed)
-    # -map_metadata 0   : keep metadata (creation date etc.)
-    if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
-        -map 0:V:0 -map_metadata 0 \
-        "${video_opts[@]}" \
-        -an \
-        "$tmp_file"; then
-        echo "FAILED, keeping source: $source_file"
-        rm -f -- "$tmp_file"
-        tmp_file=""
-        rename_final "$source_file"
-        continue
-    fi
-
-    # Sanity check: durations must match within 1 second,
-    # otherwise the output is probably truncated.
-    source_duration=$(get_duration "$source_file")
-    converted_duration=$(get_duration "$tmp_file")
-    if ! awk -v a="$source_duration" -v b="$converted_duration" \
-        'BEGIN { exit !(a != "" && b != "" && (a - b) ^ 2 < 1) }'; then
-        echo "Duration mismatch ($source_duration vs $converted_duration), keeping source: $source_file"
-        rm -f -- "$tmp_file"
-        tmp_file=""
-        rename_final "$source_file"
-        continue
-    fi
-
-    # Keep the smaller of the two files
-    src_size=$(stat -c '%s' -- "$source_file")
-    out_size=$(stat -c '%s' -- "$tmp_file")
-    if (( out_size >= src_size )); then
-        echo "No size gain ($src_size -> $out_size), keeping source: $source_file"
-        rm -f -- "$tmp_file"
+    if try_convert "${video_opts[@]}"; then
+        :   # HEVC conversion is good
+    elif (( ! copy_only )) && {
+            # Fallback: HEVC conversion not usable -> keep the original video
+            # stream as is (no quality loss) and only remove audio
+            echo "Fallback, removing audio only: $filename"
+            try_convert -c:v copy
+        }; then
+        :   # audio-only removal is good
+    else
+        echo "Keeping source unchanged: $source_file"
         tmp_file=""
         rename_final "$source_file"
         continue
     fi
 
     # Converted file is good and smaller: keep it, remove the source
-    echo "Created ($src_size -> $out_size bytes): $tmp_file"
 
     # Keep the original file modification time
     touch -r "$source_file" -- "$tmp_file"

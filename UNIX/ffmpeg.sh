@@ -14,18 +14,35 @@ dir="/home/user/Videos"
 # nocaseglob: *.mp4 also matches *.MP4, *.Mp4, ...
 shopt -s nullglob nocaseglob
 
+# Only one instance at a time: a second one would delete the first one's *_TMP files
+exec 9>"$dir/.ffmpeg.sh.lock"
+flock -n 9 || { echo "Already running"; exit 1; }
+
 get_duration() {
     ffprobe -v error -show_entries format=duration -of csv=p=0 "$1"
 }
 
+# Duration of the first real video stream. The format duration is the longest
+# stream, which may be audio; the output has no audio, so compare video only.
+get_video_duration() {
+    local d
+    d=$(ffprobe -v error -select_streams V:0 -show_entries stream=duration -of csv=p=0 "$1")
+    # MKV often has no per-stream duration
+    if [[ -z "$d" || "$d" == "N/A" ]]; then
+        d=$(get_duration "$1")
+    fi
+    echo "$d"
+}
+
 # Rename a finished file to DDDD.DDDDD_SIZE[_N].ext
+# Returns 1 if the file could not be renamed.
 rename_final() {
     local file="$1" duration prefix file_dir base size ext newname i
 
     duration=$(get_duration "$file")
     if [[ -z "$duration" || "$duration" == "N/A" ]]; then
         echo "Cannot read duration, not renaming: $file"
-        return
+        return 1
     fi
 
     # Format as 10 digits: (4 decimal before) + . + (5 after)
@@ -55,7 +72,7 @@ rename_final() {
     done
 
     if [[ "$newname" == "$file" ]]; then
-        return
+        return 0
     fi
 
     echo "Renaming:"
@@ -74,6 +91,7 @@ rename_final() {
 # -map 0:V:0        : first video stream only (capital V skips cover images)
 # -an               : no audio (all audio tracks are removed)
 # -map_metadata 0   : keep metadata (creation date etc.)
+# +faststart        : moov atom at the start, playback starts at once over network
 try_convert() {
     local max_percent="$1"
     shift
@@ -82,7 +100,7 @@ try_convert() {
     if ! ffmpeg -nostdin -hide_banner -y -i "$source_file" \
         -map 0:V:0 -map_metadata 0 \
         "$@" \
-        -an \
+        -an -movflags +faststart \
         "$tmp_file"; then
         echo "FAILED: $source_file"
         rm -f -- "$tmp_file"
@@ -90,7 +108,7 @@ try_convert() {
     fi
 
     # Durations must match within 1 second, otherwise the output is probably truncated.
-    source_duration=$(get_duration "$source_file")
+    source_duration=$(get_video_duration "$source_file")
     converted_duration=$(get_duration "$tmp_file")
     if ! awk -v a="$source_duration" -v b="$converted_duration" \
         'BEGIN { exit !(a != "" && b != "" && (a - b) ^ 2 < 1) }'; then
@@ -112,11 +130,55 @@ try_convert() {
     return 0
 }
 
+# Usage: worth_encoding MAX_PERCENT VIDEO_OPTIONS...
+# Quick estimate before a long full re-encode: encode 3 short samples (at 20%,
+# 50%, 80% of the video) and compare with the source video bytes of the same
+# parts. Returns 1 if the full encode will almost surely miss MAX_PERCENT
+# (5% safety margin), else 0. Short videos are always worth a try.
+# The samples are written to $tmp_file (overwritten later, removed on Ctrl+C).
+worth_encoding() {
+    local max_percent="$1"
+    shift
+    local sample_len=10 dur pct pos src_bytes=0 out_bytes=0 b
+
+    dur=$(get_video_duration "$source_file")
+    # Short video (< 90 s): a full encode is cheap enough
+    awk -v d="$dur" 'BEGIN { exit !(d != "" && d != "N/A" && d >= 90) }' || return 0
+
+    for pct in 20 50 80; do
+        pos=$(awk -v d="$dur" -v p="$pct" 'BEGIN { printf "%.3f", d * p / 100 }')
+
+        # Source video bytes from $pos for $sample_len seconds (starts at the
+        # keyframe before $pos, so slightly too big: errs towards encoding)
+        b=$(ffprobe -v error -select_streams V:0 -read_intervals "${pos}%+${sample_len}" \
+            -show_entries packet=size -of csv=p=0 "$source_file" |
+            awk -F, '{ s += $1 } END { print s + 0 }')
+        (( src_bytes += b ))
+
+        ffmpeg -nostdin -v error -y -ss "$pos" -t "$sample_len" -i "$source_file" \
+            -map 0:V:0 "$@" -an "$tmp_file" || { rm -f -- "$tmp_file"; return 0; }
+        (( out_bytes += $(stat -c '%s' -- "$tmp_file") ))
+    done
+    rm -f -- "$tmp_file"
+
+    if (( src_bytes > 0 && out_bytes * 100 >= src_bytes * (max_percent + 5) )); then
+        echo "Samples: $src_bytes -> $out_bytes bytes, too little gain expected"
+        return 1
+    fi
+    echo "Samples: $src_bytes -> $out_bytes bytes, encoding"
+    return 0
+}
+
 # If the script is interrupted (Ctrl+C, kill), remove the unfinished output
 tmp_file=""
-trap '[[ -n "$tmp_file" ]] && rm -f -- "$tmp_file"; exit 130' INT TERM
+cleanup() {
+    [[ -n "$tmp_file" ]] && rm -f -- "$tmp_file"
+    exit "$1"
+}
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
-for source_file in "$dir"/*.{mp4,mov,mkv}; do
+for source_file in "$dir"/*.{mp4,mov,mkv,m4v,avi,webm,3gp,mts,wmv}; do
 
     filename=$(basename -- "$source_file")
     filename_noext="${filename%.*}"
@@ -150,8 +212,9 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
     # Codec of the first real video stream (V = skip embedded cover images)
     codec=$(ffprobe -v error -select_streams V:0 -show_entries stream=codec_name -of csv=p=0 "$source_file")
 
-    # -crf 22           : lower = better quality / bigger file (20..22 ~ looks like source)
-    # -preset slow      : smaller files than "fast" at the same quality
+    # -crf 21           : lower = better quality / bigger file (20..22 ~ looks like source)
+    # -preset medium    : ~2.3x faster than "slow"; -1 CRF compensates the quality
+    #                     (files ~5-10% bigger). Use "slow" for max compression.
     # yuv420p10le       : 10-bit, better compression and less banding for x265
     # -tag:v hvc1       : makes HEVC playable on Apple devices / QuickTime
     # -tune animation   : add only for cartoons / anime
@@ -163,21 +226,42 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
             copy_only=1
             max_percent=100   # lossless: any size gain is worth it
             ;;
-        av1)
-            # Already AV1: copy video as is (no quality loss), only drop audio
+        av1|vp9)
+            # Already AV1 / VP9 (efficient codecs, x265 gains little): copy video as is (no quality loss), only drop audio
             echo "Already $codec, removing audio only: $filename"
             video_opts=(-c:v copy)
             copy_only=1
             max_percent=100   # lossless: any size gain is worth it
             ;;
         *)
-            video_opts=(-c:v libx265 -crf 22 -preset slow -pix_fmt yuv420p10le -tag:v hvc1)
+            video_opts=(-c:v libx265 -crf 21 -preset medium -pix_fmt yuv420p10le -tag:v hvc1
+                        -x265-params log-level=error)
             copy_only=0
             max_percent=90    # re-encode loses some quality: require >= 10% gain
             ;;
     esac
 
-    if try_convert "$max_percent" "${video_opts[@]}"; then
+    # Efficient codec and no audio: nothing to gain, just rename
+    if (( copy_only )); then
+        has_audio=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$source_file")
+        if [[ -z "$has_audio" ]]; then
+            echo "No audio, already $codec, nothing to do: $filename"
+            tmp_file=""
+            rename_final "$source_file"
+            continue
+        fi
+    fi
+
+    if (( ! copy_only )) && ! worth_encoding "$max_percent" "${video_opts[@]}"; then
+        # Samples show HEVC won't help: skip the slow full encode
+        echo "Fallback, removing audio only: $filename"
+        try_convert 100 -c:v copy || {
+            echo "Keeping source unchanged: $source_file"
+            tmp_file=""
+            rename_final "$source_file"
+            continue
+        }
+    elif try_convert "$max_percent" "${video_opts[@]}"; then
         :   # HEVC conversion is good
     elif (( ! copy_only )) && {
             # Fallback: HEVC conversion not usable -> keep the original video
@@ -198,10 +282,16 @@ for source_file in "$dir"/*.{mp4,mov,mkv}; do
     # Keep the original file modification time
     touch -r "$source_file" -- "$tmp_file"
 
-    rm -- "$source_file"
+    # Rename first, delete the source only after a successful rename:
+    # an interrupt or failure here leaves at worst a duplicate, never a loss
+    # (a *_TMP file is deleted by the next run).
     final_file="$tmp_file"
     tmp_file=""
-    rename_final "$final_file"
+    if rename_final "$final_file"; then
+        rm -- "$source_file"
+    else
+        echo "Rename failed, keeping source: $source_file"
+    fi
 done
 
 echo "Convertation done."

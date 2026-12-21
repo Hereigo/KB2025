@@ -1,13 +1,13 @@
 
-## 1. Ask in plain English
+### 1. Ask in plain English
 
-## 2. A tiny bit of context
+### 2. A tiny bit of context
 
-## 3. Attash what good looks like.
+### 3. Attash what good looks like.
 
-## 4. 
+### 4. 
 
-## PR review:
+### 9. PR review:
 
 - **Sonnet 5.5** is the right default for resolving PR review comments. Most comments are well-scoped edits like renames, missing null checks, test additions and style fixes, and it handles those quickly and cheaply. It's also the model you're talking to now.
 

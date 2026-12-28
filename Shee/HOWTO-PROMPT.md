@@ -3,11 +3,35 @@
 
 - Ask in plain English
 - A tiny bit of context
-- Attash what good looks like.
-- Tokens now words but parts of words. Tokens are the unit of input, output, and cost.
-- The context window is a fixed token budget that holds the whole request at once. - A long session running requires to trim or summarize history before each call.
-- Sampling makes generation non-deterministic. The same prompt can give different answers - it produces a probability distribution over possible next tokens and then samples from it.
+- Attash what good looks like. Few examples if possible.
+- Setup edge-cases to define direction.
+- **Tokens aren't words** but parts of words. Tokens are the unit of input, output, and cost.
+- The **context window is a fixed** token budget that holds the whole request at once. - A long session running requires to trim or summarize history before each call.
+- Sampling makes the **code generation non-deterministic**. The same prompt can give different answers - it produces a probability distribution over possible next tokens and then samples from it.
 - Non-determinism is the primary consequence of sampling: identical inputs do not guarantee identical outputs.
+
+### 2. Four Technics: System prompts, XML, few-shot, and output constraints
+
+> #### If AI output is wrong - identify which of the four techniques is absent and add it.
+
+- **Wrong format:** This is caused due to a missing output constraint. The prompt never specified what shape the result should take.
+- **Wrong content or scope drift:** This is caused due to an underspecified system prompt; the behavioral contract was too vague to hold across conversations.
+- **Correct task but hallucinated structure:** This happens when few-shot examples are needed. Claude cannot infer the exact structure from a description alone.
+- **Good output on simple inputs but breaks on edge cases:** The prompt handles the happy path but has no constraint covering the variant the parser breaks on.
+
+> #### XML tags mark where each example ends and begins, so Claude does not read the examples as part of the instruction.
+
+```xml
+System: "You are a support classifier. Classify each ticket into exactly one of: BILLING, TECHNICAL, ESCALATION. Return only the label. No other text."
+
+<sample_input>My account shows two charges for April.</sample_input>
+<ideal_output>BILLING</ideal_output>
+
+<sample_input>The API keeps returning a 429 error.</sample_input>
+<ideal_output>TECHNICAL</ideal_output>
+
+User: <ticket>I was charged twice for the same month.</ticket>
+```
 
 ### 2. Models
 (choosing model to work with PR):

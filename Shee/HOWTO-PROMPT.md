@@ -32,6 +32,17 @@ System: "You are a support classifier. Classify each ticket into exactly one of:
 
 User: <ticket>I was charged twice for the same month.</ticket>
 ```
+### Good example:
+
+
+**Input:**
+```xml
+<ticket>My API key stopped working after I rotated it last night. I have a production deployment that is failing. This needs to be fixed immediately.</ticket>
+```
+**Good Prompt:**
+```
+"You are a support ticket processor. Extract the key information from each ticket and return only a JSON object with exactly these three fields: category (one of: billing, technical, escalation), urgency (one of: low, medium, high, critical), and summary (a single sentence describing the issue). Return only the JSON object. No other text."
+```
 
 ### 2. Models
 (choosing model to work with PR):
